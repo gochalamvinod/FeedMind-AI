@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="fmGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#059669" />
+      <stop offset="55%" stop-color="#0284c7" />
+      <stop offset="100%" stop-color="#123C35" />
+    </linearGradient>
+    <linearGradient id="streamGrad" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#e0f2fe" />
+      <stop offset="100%" stop-color="#ffffff" />
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#fmGradient)" />
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="none" stroke="#34d399" stroke-width="1.5" stroke-opacity="0.4" />
+
+  <!-- RSS / Knowledge Stream Arcs & Lines -->
+  <rect x="14" y="18" width="24" height="5" rx="2.5" fill="#ffffff" />
+  <rect x="14" y="28" width="32" height="5" rx="2.5" fill="url(#streamGrad)" opacity="0.95" />
+  <rect x="14" y="38" width="20" height="5" rx="2.5" fill="url(#streamGrad)" opacity="0.88" />
+  <circle cx="45" cy="41" r="5" fill="#6ee7b7" />
+
+  <!-- AI Spark -->
+  <path d="M49 11 Q49 16 54 16 Q49 16 49 21 Q49 16 44 16 Q49 16 49 11 Z" fill="#fbbf24" />
+</svg>

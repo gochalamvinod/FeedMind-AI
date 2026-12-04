@@ -1,0 +1,47 @@
+# ==============================================================================
+# FeedMind AI - Render Blueprint Deployment Specification
+# Supports 1-Click Free Tier Docker deployment (Node 20 + React SPA + Python
+# Scrapling + embedded ChromaDB HTTP server, OR connect external CHROMA_URL).
+# ==============================================================================
+
+services:
+  - type: web
+    name: feedmind-ai
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "10000"
+      - key: MONGODB_URI
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.1-flash-lite
+      - key: GEMINI_EMBEDDING_MODEL
+        value: gemini-embedding-2
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRE
+        value: 7d
+      - key: CHROMA_URL
+        value: http://127.0.0.1:8000
+      - key: CHROMA_COLLECTION
+        value: article_chunks
+      - key: ADMIN_EMAIL
+        value: admin@feedmind.ai
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_INVITE_CODE
+        sync: false
+      - key: USE_SCRAPLING
+        value: "true"
+      - key: AI_RATE_LIMIT_MAX
+        value: "30"
+      - key: AI_RATE_LIMIT_WINDOW_MS
+        value: "60000"
+      - key: INGEST_CRON
+        value: "*/15 * * * *"
