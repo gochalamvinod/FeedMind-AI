@@ -8,8 +8,8 @@ FeedMind AI collects articles from RSS/Atom feeds and public JSON APIs on a sche
 
 ## Problem & Solution
 
-- **Problem:** Sending full PDFs, documents, or raw HTML pages to an LLM on every prompt wastes context tokens on boilerplate markup and increases latency and cost.
-- **Solution:** FeedMind AI indexes cleaned, deduplicated chunks in ChromaDB (`HNSW` cosine) and retrieves only the top matching chunks (capped at `4,800` chars / ~`1,200` tokens) via `@langchain/core` LCEL chains into `gemini-3.1-flash-lite`, returning `[1]`/`[2]` citations and token-savings telemetry.
+- **Problem Statement:** When users upload very large files (for example, a 100 MB report or multi-page PDF) or share heavy web pages and ask AI questions about them, sending the entire raw text to an LLM on every prompt is slow, hits context limits, wastes tokens on boilerplate clutter, and becomes very expensive—especially across multiple follow-up questions. Standard AI tools can also hallucinate when answers are missing, mix files across users, or fail completely when external AI APIs experience downtime.
+- **Solution (90%+ Token Reduction):** Instead of passing full files on every query, FeedMind AI cleans, deduplicates, chunks, and indexes content once in ChromaDB (`HNSW` cosine) and retrieves only the top relevant chunks—strictly capped at `4,800` chars (~`1,200` tokens) per question—via `@langchain/core` LCEL chains into `gemini-3.1-flash-lite`. This cuts prompt token usage by **90%+** on large documents while returning grounded `[1]`/`[2]` citations, policy guardrails, live token-savings telemetry, and an automatic deterministic offline fallback.
 - **Verified Evaluation ([`docs/EVALUATION.md`](docs/EVALUATION.md)):** Across the 26-question benchmark (`npm run test:eval`, deterministic mode): **100% retrieval hit rate (`20/20`)**, **100% citation correctness (`20/20`)**, **100% unanswerable refusal rate (`6/6`)**, **21 ms / 44 ms** search (`p50/p95`), and **32 ms / 57 ms** Ask AI (`p50/p95`) latency.
 
 ---
@@ -36,7 +36,7 @@ FeedMind AI collects articles from RSS/Atom feeds and public JSON APIs on a sche
 
 **Key Features & Guardrails:**
 - **Deduplication:** Canonical URLs (strips `utm_*`, `fbclid`, `gclid`, `ref`, `source`), SHA-256 content hashes, and Jaccard title similarity (`>= 0.88`).
-- **Security & Isolation:** Strict per-user/per-chat document access control ([`articleAccess.js`](server/utils/articleAccess.js)), CORS origin validation, prompt-injection/secret-exfiltration & word-bounded custom policies ([`policyGuard.js`](server/services/ai/policyGuard.js)), SSRF private-IP/DNS/redirect blocking ([`ssrfGuard.js`](server/utils/ssrfGuard.js)), CAPTCHA fail-fast (`HTTP 422`), archive rejection (`HTTP 400`), and binary/image rejection (`HTTP 415`).
+- **Security & Isolation:** Strict per-user/per-chat document access control ([`articleAccess.js`](server/utils/articleAccess.js)), CORS origin validation, prompt-injection/secret-exfiltration & word-bounded custom policies ([`policyGuard.js`](server/services/ai/policyGuard.js)), SSRF private-IP/DNS/redirect blocking ([`ssrfGuard.js`](server/utils/ssrfGuard.js)), upload guardrails (`15 MB` max per file / `5` files per request in [`ingest.js`](server/routes/ingest.js)), CAPTCHA fail-fast (`HTTP 422`), archive rejection (`HTTP 400`), and binary/image rejection (`HTTP 415`).
 - **Unsupported Formats:** Images/binaries (`.png`, `.jpg`, `.webp`, executables) and scanned image-only PDFs (no OCR/vision pipeline yet).
 
 ---
