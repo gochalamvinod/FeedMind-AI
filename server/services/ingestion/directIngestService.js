@@ -258,6 +258,7 @@ async function ingestUploadedDocument({ file, category, title, userId, userName,
     publishedAt: new Date(),
     rawContent: parsed.cleanText.slice(0, 120000),
     cleanContent: parsed.cleanText,
+    documentMeta: parsed.documentMeta || null,
     contentHash,
     embeddingStatus: 'pending',
   });

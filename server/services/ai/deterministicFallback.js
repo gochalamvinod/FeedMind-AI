@@ -126,6 +126,34 @@ class DeterministicEmbeddings extends Embeddings {
   }
 }
 
+const QUERY_NOISE_WORDS = new Set([
+  'many', 'much', 'there', 'here', 'pdf', 'pdfs', 'file', 'files', 'doc', 'docs',
+  'thing', 'things', 'kind', 'type', 'please', 'help', 'show', 'tell', 'want',
+  'need', 'find', 'check', 'make', 'create', 'generate', 'write', 'anything',
+  'something', 'everything', 'info', 'information', 'details', 'detail', 'entire',
+  'whole', 'full', 'attached', 'uploaded', 'saved', 'say', 'says', 'mention', 'mentions',
+]);
+
+function extractSignalTokens(text) {
+  const base = tokenize(text);
+  const filtered = base.filter((t) => !QUERY_NOISE_WORDS.has(t));
+  return filtered.length > 0 ? filtered : base;
+}
+
+function stripSummaryHeaderFromBody(body) {
+  return String(body || '')
+    .replace(/^Document Summary:[^\n]+(?:\n|$)/i, '')
+    .replace(/^Additional sections:[^\n]+(?:\n|$)/i, '')
+    .replace(/^Sample questions found:[^\n]+(?:\n|$)/i, '')
+    .trim();
+}
+
+function formatSentenceWithCitation(text, index) {
+  const cleaned = String(text || '').replace(/[.]+$/, '').trim();
+  if (!cleaned) return '';
+  return /[?!]$/.test(cleaned) ? `${cleaned} [${index}]` : `${cleaned} [${index}].`;
+}
+
 /**
  * Split text into clean sentences.
  */
@@ -133,7 +161,7 @@ function splitSentences(text) {
   if (!text || typeof text !== 'string') return [];
   return text
     .replace(/\s+/g, ' ')
-    .split(/(?<=[.!?])\s+/)
+    .split(/(?<!(?:^|\s)(?:\d{1,3}|Q|No|Dr|Mr|Mrs|Ms|Prof|Fig|St|vs|etc))(?<=[.!?])\s+/)
     .map((s) => s.trim())
     .filter((s) => s.length > 15);
 }
@@ -210,7 +238,7 @@ class DeterministicChatModel extends SimpleChatModel {
     // Mode 1: Strictly grounded Ask AI RAG prompt
     const parsed = parseContextBlocks(combinedPrompt);
     if (parsed) {
-      return this._answerRagQuestion(parsed.question, parsed.blocks);
+      return this._answerRagQuestion(parsed.question, parsed.blocks, messages);
     }
 
     // Mode 2: Summary / Digest prompt
@@ -230,7 +258,7 @@ class DeterministicChatModel extends SimpleChatModel {
     });
   }
 
-  _answerRagQuestion(question, blocks) {
+  _answerRagQuestion(question, blocks, messages = []) {
     if (!blocks.length) {
       return JSON.stringify({
         refused: true,
@@ -242,6 +270,7 @@ class DeterministicChatModel extends SimpleChatModel {
     }
 
     const qTokens = tokenize(question);
+    const signalTokens = extractSignalTokens(question);
     const questionYears = Array.from(new Set(String(question || '').match(/\b(?:19|20)\d{2}\b/g) || []));
     const fullCorpusLower = blocks.map((b) => `${b.header} ${b.body}`.toLowerCase()).join(' ');
     if (questionYears.length > 0 && questionYears.some((yr) => !fullCorpusLower.includes(yr))) {
@@ -254,33 +283,284 @@ class DeterministicChatModel extends SimpleChatModel {
       });
     }
 
-    // Handle explicit page-count queries directly when Document Summary metadata is present in retrieved chunks
-    if (/\b(pages?|how many pages?)\b/i.test(question)) {
+    // 1. Page / Word count queries
+    if (/\b(?:how many\s+pages?|page\s+count|total\s+pages?|how many\s+words?|word\s+count)\b/i.test(question)) {
       for (const block of blocks) {
         const pageMatch = String(block.body || '').match(
-          /Document Summary:\s*File\s+"([^"]+)"\s+contains\s+(\d+)\s+pages(?:\s+\((\d+)\s+words\))?/i
+          /Document Summary:\s*File\s+"([^"]+)"\s+(?:contains\s+(\d+)\s+pages\s*)?(?:\((\d+)\s+words\))?/i
         );
-        if (pageMatch) {
+        if (pageMatch && (pageMatch[2] || pageMatch[3])) {
           const [, fileName, pageCount, wordCount] = pageMatch;
           const wordsNote = wordCount ? ` (${wordCount} words)` : '';
+          const ans = pageCount
+            ? `The document "${fileName}" contains ${pageCount} pages${wordsNote} [${block.index}].`
+            : `The document "${fileName}" contains ${wordCount} words [${block.index}].`;
           return JSON.stringify({
             refused: false,
-            answer: `The document "${fileName}" contains ${pageCount} pages${wordsNote} [${block.index}].`,
+            answer: ans,
             citedIndices: [block.index],
           });
         }
       }
     }
 
+    // 2. MCQ / Question count queries (reads structural metadata instead of guessing from unrelated prose)
+    if (
+      /\b(?:how many\s+(?:mcq|mcqs|questions?|problems?|items?)|total\s+(?:number\s+of\s+)?(?:mcq|mcqs|questions?|problems?)|(?:mcq|question)\s+count|number\s+of\s+(?:mcq|mcqs|questions?))\b/i.test(
+        question
+      )
+    ) {
+      for (const block of blocks) {
+        const body = String(block.body || '');
+        const docMatch = body.match(
+          /Document Summary:\s*File\s+"([^"]+)"\s+(?:contains\s+(\d+)\s+pages\s*)?(?:\((\d+)\s+words\))?/i
+        );
+        const structMatch = body.match(
+          /Detected structure:\s*(\d+)\s+(?:numbered\s+)?(MCQ\s+)?questions\s*\(([^)]+)\)/i
+        );
+        const sectionsMatch = body.match(/Sections:\s*([^.\n]+)/i);
+
+        if (structMatch) {
+          const count = structMatch[1];
+          const isMcq = Boolean(structMatch[2]);
+          const rangeInfo = structMatch[3];
+          const fileName = docMatch?.[1] || block.header.split('(')[0].trim();
+          const scaleNote =
+            docMatch?.[2] && docMatch?.[3]
+              ? ` across ${docMatch[2]} pages (${docMatch[3]} words)`
+              : docMatch?.[3]
+                ? ` (${docMatch[3]} words)`
+                : '';
+          const secNote = sectionsMatch?.[1] ? ` Sections detected: ${sectionsMatch[1].trim()}.` : '';
+          return JSON.stringify({
+            refused: false,
+            answer: `The document "${fileName}" contains approximately ${count} numbered ${
+              isMcq ? 'MCQ ' : ''
+            }questions (${rangeInfo}${scaleNote}) [${block.index}].${secNote}`,
+            citedIndices: [block.index],
+          });
+        }
+
+        if (docMatch) {
+          // Fallback scan across retrieved excerpts before concluding 0 numbered MCQs
+          const combinedBodies = blocks.map((b) => stripSummaryHeaderFromBody(b.body)).join('\n');
+          const explicitMatches =
+            combinedBodies.match(/(?:^|\n|\s)(?:Q(?:uestion)?\.?\s*#?\d+|\d{1,3}[.)]\s+[A-Z"'(\[])/g) || [];
+          const fileName = docMatch[1];
+          const scaleNote = docMatch[2]
+            ? `${docMatch[2]} pages${docMatch[3] ? `, ${docMatch[3]} words` : ''}`
+            : `${docMatch[3] || ''} words`;
+          if (explicitMatches.length >= 3) {
+            return JSON.stringify({
+              refused: false,
+              answer: `At least ${explicitMatches.length} numbered questions appear in the retrieved sections of "${fileName}" (${scaleNote}) [${block.index}].`,
+              citedIndices: [block.index],
+            });
+          }
+          return JSON.stringify({
+            refused: false,
+            answer: `No numbered MCQ questions were detected in "${fileName}" (${scaleNote}) [${block.index}].`,
+            citedIndices: [block.index],
+          });
+        }
+      }
+    }
+
+    // 3. Section / Chapters / Topics listing queries
+    if (
+      /\b(?:list\s+(?:all\s+)?(?:sections?|chapters?|topics?|headings?)|what\s+(?:sections?|chapters?|topics?)|table\s+of\s+contents|outline)\b/i.test(
+        question
+      )
+    ) {
+      const sectionLines = [];
+      const cited = new Set();
+      for (const block of blocks) {
+        const body = String(block.body || '');
+        const secMatch = body.match(/Sections:\s*([^.\n]+)/i);
+        const addSecMatch = body.match(/Additional sections:\s*([^.\n]+)/i);
+        if (secMatch?.[1]) {
+          cited.add(block.index);
+          secMatch[1].split(';').forEach((s) => {
+            const clean = s.trim();
+            if (clean && !sectionLines.some((x) => x.text === clean)) {
+              sectionLines.push({ text: clean, index: block.index });
+            }
+          });
+        }
+        if (addSecMatch?.[1]) {
+          cited.add(block.index);
+          addSecMatch[1].split(';').forEach((s) => {
+            const clean = s.trim();
+            if (clean && !sectionLines.some((x) => x.text === clean)) {
+              sectionLines.push({ text: clean, index: block.index });
+            }
+          });
+        }
+      }
+      if (sectionLines.length > 0) {
+        const bullets = sectionLines
+          .slice(0, 12)
+          .map((s) => `- ${s.text} [${s.index}]`)
+          .join('\n');
+        return JSON.stringify({
+          refused: false,
+          answer: `Detected sections and topics:\n${bullets}`,
+          citedIndices: Array.from(cited).sort((a, b) => a - b),
+        });
+      }
+    }
+
+    // 4. Sample questions / Quiz listing queries
+    if (
+      /\b(?:sample\s+(?:questions?|mcqs?)|practice\s+(?:questions?|quiz|mcqs?)|give\s+(?:me\s+)?(?:\d+\s+)?(?:questions?|mcqs?|quiz)|list\s+(?:some\s+)?(?:questions?|mcqs?))\b/i.test(
+        question
+      )
+    ) {
+      const numMatch = question.match(/\b(\d+)\b/);
+      const desired = numMatch ? Math.min(6, Math.max(1, Number(numMatch[1]))) : 3;
+      const samples = [];
+      const usedIdx = new Set();
+
+      for (const block of blocks) {
+        const body = String(block.body || '');
+        const sampleLine = body.match(/Sample questions found:\s*([^\n]+)/i);
+        if (sampleLine?.[1]) {
+          for (const part of sampleLine[1].split('|')) {
+            const clean = part.trim();
+            if (clean && samples.length < desired) {
+              samples.push({ text: clean, index: block.index });
+              usedIdx.add(block.index);
+            }
+          }
+        }
+      }
+
+      if (samples.length < desired) {
+        for (const block of blocks) {
+          const cleanBody = stripSummaryHeaderFromBody(block.body);
+          const inlineQuestions = Array.from(
+            cleanBody.matchAll(
+              /(?:^|\n|\s)(?:Q(?:uestion)?\.?\s*#?\d+|\d{1,3}\s*[.)])\s+[A-Z"'(\[][^\n]{15,240}/g
+            )
+          ).map((m) => m[0].replace(/\s+/g, ' ').trim());
+
+          const qCandidates = [
+            ...inlineQuestions,
+            ...splitSentences(cleanBody).filter(
+              (s) =>
+                s.includes('?') ||
+                /\([a-dA-D1-4]\)/.test(s) ||
+                /^(?:Q(?:uestion)?\.?\s*#?\d+|\d{1,3}[.)]\s+[A-Z])/.test(s)
+            ),
+          ];
+          for (const qc of qCandidates) {
+            if (samples.length >= desired) break;
+            const normQc = qc.slice(0, 260);
+            if (!samples.some((s) => s.text === normQc || s.text.includes(normQc) || normQc.includes(s.text))) {
+              samples.push({ text: normQc, index: block.index });
+              usedIdx.add(block.index);
+            }
+          }
+        }
+      }
+
+      if (samples.length > 0) {
+        const formatted = samples
+          .map((s, i) => `${i + 1}. ${s.text} [${s.index}]`)
+          .join('\n');
+        return JSON.stringify({
+          refused: false,
+          answer: `Here are sample questions from the document:\n${formatted}`,
+          citedIndices: Array.from(usedIdx).sort((a, b) => a - b),
+        });
+      }
+    }
+
+    // 5. Summary / Overview / Key takeaways / Simple explanation queries
+    if (
+      /\b(?:summar(?:ize|y)|overview|key\s+(?:points?|takeaways?)|what\s+is\s+(?:this|it)\s+about|main\s+(?:points?|ideas?|topics?)|explain\s+(?:this|it)|briefly|in\s+short)\b/i.test(
+        question
+      )
+    ) {
+      const picked = [];
+      const usedIdx = new Set();
+      let metaNote = '';
+
+      for (const block of blocks) {
+        const headerLine = String(block.body || '').match(/^(Document Summary:[^\n]+)/i)?.[1];
+        if (headerLine && !metaNote) {
+          metaNote = `${headerLine.replace(/^Document Summary:\s*/i, '').trim()} [${block.index}]`;
+          usedIdx.add(block.index);
+        }
+
+        const cleanBody = stripSummaryHeaderFromBody(block.body);
+        const sents = splitSentences(cleanBody);
+        if (sents.length > 0 && picked.length < 4) {
+          const candidate = sents[0].slice(0, 240);
+          if (!picked.some((p) => p.text === candidate)) {
+            picked.push({ text: candidate, index: block.index });
+            usedIdx.add(block.index);
+          }
+        }
+      }
+
+      if (picked.length > 0 || metaNote) {
+        const lines = [];
+        if (metaNote) lines.push(metaNote);
+        for (const item of picked) {
+          lines.push(`- ${formatSentenceWithCitation(item.text, item.index)}`);
+        }
+        return JSON.stringify({
+          refused: false,
+          answer: lines.join('\n'),
+          citedIndices: Array.from(usedIdx).sort((a, b) => a - b),
+        });
+      }
+    }
+
+    // 6. Follow-up formatting requests over previous assistant turn (e.g. "bullet points", "shorter")
+    const isShortFormatFollowUp =
+      qTokens.length <= 4 &&
+      /\b(shorter|short|bullet|bullets|brief|simplify|rephrase|concise|points)\b/i.test(question);
+    if (isShortFormatFollowUp && Array.isArray(messages) && messages.length > 1) {
+      const priorAi = [...messages]
+        .slice(0, -1)
+        .reverse()
+        .find((m) => {
+          const role = typeof m._getType === 'function' ? m._getType() : m.role;
+          return role === 'ai' || role === 'assistant';
+        });
+      const priorText = typeof priorAi?.content === 'string' ? priorAi.content : '';
+      const priorSents = splitSentences(priorText);
+      if (priorSents.length > 0) {
+        const bullets = priorSents.slice(0, 4).map((s) => `- ${s}`).join('\n');
+        return JSON.stringify({
+          refused: false,
+          answer: bullets,
+          citedIndices: [blocks[0].index],
+        });
+      }
+    }
+
+    // 7. Specific Page / Question number lookups or Factual Q&A
     const rankedSentences = [];
+    const pageTarget = question.match(/\b(?:page|pg)s?\.?\s*#?\s*(\d{1,4})\b/i)?.[1];
+    const qNumTarget = question.match(/\b(?:question|q\.?|no\.?|item)s?\s*#?\s*(\d{1,4})\b/i)?.[1];
 
     for (const block of blocks) {
-      const fullText = `${block.header}. ${block.body}`;
-      const blockOverlap = scoreOverlap(qTokens, fullText);
-      const sentences = splitSentences(block.body);
+      const cleanBody = stripSummaryHeaderFromBody(block.body) || block.body;
+      const fullText = `${block.header}. ${cleanBody}`;
+      const blockOverlap = scoreOverlap(signalTokens, fullText);
+      const sentences = splitSentences(cleanBody);
       for (const sent of sentences) {
-        const sentOverlap = scoreOverlap(qTokens, sent);
-        const combinedScore = sentOverlap.score * 0.75 + blockOverlap.score * 0.25;
+        const sentOverlap = scoreOverlap(signalTokens, sent);
+        let combinedScore = sentOverlap.score * 0.75 + blockOverlap.score * 0.25;
+        if (pageTarget && new RegExp(`\\[Page\\s+${pageTarget}\\]`, 'i').test(block.body)) {
+          combinedScore += 0.45;
+        }
+        if (qNumTarget && new RegExp(`\\b(?:Q(?:uestion)?\\.?\\s*#?${qNumTarget}|${qNumTarget}[.)])\\b`, 'i').test(sent)) {
+          combinedScore += 0.55;
+        }
         rankedSentences.push({
           index: block.index,
           sentence: sent,
@@ -293,8 +573,8 @@ class DeterministicChatModel extends SimpleChatModel {
     rankedSentences.sort((a, b) => b.score - a.score || a.index - b.index);
     const best = rankedSentences[0];
 
-    // Strict refusal check: require meaningful query-term overlap with retrieved evidence
-    const uniqueQCount = new Set(qTokens).size;
+    // Strict refusal check: require meaningful signal-term overlap with retrieved evidence
+    const uniqueQCount = new Set(signalTokens).size;
     const minScore = uniqueQCount <= 3 ? 0.4 : 0.28;
     const minMatched = uniqueQCount >= 2 ? 2 : 1;
 
@@ -302,7 +582,7 @@ class DeterministicChatModel extends SimpleChatModel {
     const blockMatchCounts = new Map();
     for (const item of rankedSentences.slice(0, 6)) {
       if (item.score > 0.12) {
-        const matched = scoreOverlap(qTokens, item.sentence).matched;
+        const matched = scoreOverlap(signalTokens, item.sentence).matched;
         for (const t of matched) {
           totalMatchedAcrossTop.add(t);
         }
@@ -342,7 +622,11 @@ class DeterministicChatModel extends SimpleChatModel {
       if (selected.length >= 4) break;
       if (candidate.score < 0.15 && selected.length >= 1) continue;
       if (seenSentences.has(candidate.sentence)) continue;
-      if (selected.length >= 1 && usedIndices.has(candidate.index) && rankedSentences.some((r) => !usedIndices.has(r.index) && r.score >= 0.18)) {
+      if (
+        selected.length >= 1 &&
+        usedIndices.has(candidate.index) &&
+        rankedSentences.some((r) => !usedIndices.has(r.index) && r.score >= 0.18)
+      ) {
         continue;
       }
       seenSentences.add(candidate.sentence);
@@ -360,10 +644,7 @@ class DeterministicChatModel extends SimpleChatModel {
       }
     }
 
-    const answerLines = selected.map((s) => {
-      const cleaned = s.sentence.replace(/[.]+$/, '').trim();
-      return /[?!]$/.test(cleaned) ? `${cleaned} [${s.index}]` : `${cleaned} [${s.index}].`;
-    });
+    const answerLines = selected.map((s) => formatSentenceWithCitation(s.sentence, s.index));
     return JSON.stringify({
       refused: false,
       answer: answerLines.join(' '),

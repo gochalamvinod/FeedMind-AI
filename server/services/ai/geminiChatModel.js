@@ -6,14 +6,21 @@ function isTransientGeminiError(err) {
   const status = Number(err?.status || err?.code || 0);
   const msg = String(err?.message || '').toLowerCase();
   return (
+    status === 500 ||
+    status === 502 ||
     status === 503 ||
     status === 429 ||
     status === 504 ||
     msg.includes('503') ||
+    msg.includes('502') ||
+    msg.includes('500') ||
     msg.includes('high demand') ||
+    msg.includes('overloaded') ||
     msg.includes('unavailable') ||
     msg.includes('rate limit') ||
-    msg.includes('timed out')
+    msg.includes('timed out') ||
+    msg.includes('fetch failed') ||
+    msg.includes('econnreset')
   );
 }
 

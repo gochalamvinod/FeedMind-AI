@@ -127,6 +127,10 @@ const articleSchema = new mongoose.Schema(
       default: 0,
       min: [0, 'chunkCount cannot be negative'],
     },
+    documentMeta: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
   },
   {
     collection: 'articles',

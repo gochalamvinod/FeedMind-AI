@@ -127,8 +127,8 @@ async function askAi(req, res, next) {
       });
     }
 
-    if (cleanQuestion.length > 1000) {
-      return res.status(400).json({ error: 'Question must be 1000 characters or fewer' });
+    if (cleanQuestion.length > 2500) {
+      return res.status(400).json({ error: 'Question must be 2500 characters or fewer' });
     }
 
     const effectiveHistory = chatSession

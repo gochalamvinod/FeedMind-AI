@@ -814,4 +814,67 @@ test('End-to-end MERN + ChromaDB + LangChain RAG lifecycle', async () => {
   await request(app)
     .delete(`/api/admin/policies/${hrPolRes.body.policy._id}`)
     .set('Authorization', `Bearer ${adminToken}`);
+
+  // 13. Deep RAG end-to-end flow: MCQ counting, deep page/question lookup, summaries & follow-ups in a dedicated chat
+  const examChatRes = await request(app)
+    .post('/api/chats')
+    .set('Authorization', `Bearer ${readerToken}`)
+    .send({ title: 'Exam Paper Analysis' });
+  assert.equal(examChatRes.status, 201);
+  const examChatId = examChatRes.body.chat._id;
+
+  const examDocBody = [
+    '# PART A - ARITHMETIC AND GENERAL STUDIES',
+    ...Array.from({ length: 18 }, (_, i) => {
+      const n = i + 1;
+      const body =
+        n === 14
+          ? '14. If the cost price of 15 pens equals the selling price of 12 pens, what is the profit percentage? (a) 20% (b) 25% (c) 30% (d) 15% Ans: (b) 25% profit.'
+          : `${n}. Practice question ${n} evaluating quantitative aptitude and analytical reasoning principles? (a) Option One (b) Option Two (c) Option Three (d) Option Four Ans: (a)`;
+      return `[Page ${Math.ceil(n / 2)}]\n${body}`;
+    }),
+  ].join('\n\n');
+
+  const examUploadRes = await request(app)
+    .post('/api/ingest/document')
+    .set('Authorization', `Bearer ${readerToken}`)
+    .field('chatId', examChatId)
+    .attach('files', Buffer.from(examDocBody, 'utf8'), 'mock_exam_paper.txt');
+  assert.equal(examUploadRes.status, 201);
+  assert.equal(examUploadRes.body.primary.article.documentMeta.questionStats.questionCount, 18);
+
+  const mcqCountRes = await request(app)
+    .post('/api/ask')
+    .set('Authorization', `Bearer ${readerToken}`)
+    .send({ chatId: examChatId, question: 'how many mcq questions there in that pdf' });
+  assert.equal(mcqCountRes.status, 200);
+  assert.equal(mcqCountRes.body.refused, false);
+  assert.match(mcqCountRes.body.answer, /18/);
+  assert.ok(mcqCountRes.body.citations.length >= 1);
+
+  const deepLookupRes = await request(app)
+    .post('/api/ask')
+    .set('Authorization', `Bearer ${readerToken}`)
+    .send({ chatId: examChatId, question: 'What is the profit percentage in question 14 on page 7?' });
+  assert.equal(deepLookupRes.status, 200);
+  assert.equal(deepLookupRes.body.refused, false);
+  assert.match(deepLookupRes.body.answer, /25%|selling price/i);
+
+  const followUpRes = await request(app)
+    .post('/api/ask')
+    .set('Authorization', `Bearer ${readerToken}`)
+    .send({ chatId: examChatId, question: 'explain that in bullet points' });
+  assert.equal(followUpRes.status, 200);
+  assert.equal(followUpRes.body.refused, false);
+
+  const summarizeExamRes = await request(app)
+    .post('/api/ask')
+    .set('Authorization', `Bearer ${readerToken}`)
+    .send({ chatId: examChatId, question: 'summarize this file and list sections' });
+  assert.equal(summarizeExamRes.status, 200);
+  assert.equal(summarizeExamRes.body.refused, false);
+
+  await request(app)
+    .delete(`/api/chats/${examChatId}`)
+    .set('Authorization', `Bearer ${readerToken}`);
 });

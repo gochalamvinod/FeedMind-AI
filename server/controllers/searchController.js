@@ -1,7 +1,8 @@
 const Article = require('../models/Article');
 const Bookmark = require('../models/Bookmark');
 const { buildUserArticleAccessFilter } = require('../utils/articleAccess');
-const { getEmbeddings } = require('../services/ai/provider');
+const { getEmbeddings, getAiMode } = require('../services/ai/provider');
+const { DeterministicEmbeddings } = require('../services/ai/deterministicFallback');
 const { ChromaRetriever } = require('../services/ai/chromaRetriever');
 
 async function semanticSearch(req, res, next) {
@@ -32,14 +33,35 @@ async function semanticSearch(req, res, next) {
 
     try {
       const embeddings = getEmbeddings();
-      const retriever = new ChromaRetriever({
-        embeddings,
+      const filterOpts = {
         topK: limit * 3,
         category: category && category.toLowerCase() !== 'all' ? category : undefined,
         from: fromTs || undefined,
+      };
+      const retriever = new ChromaRetriever({
+        embeddings,
+        ...filterOpts,
       });
 
       const docs = await retriever.invoke(q);
+      if (getAiMode() === 'gemini') {
+        try {
+          const hasDetGlobal = await Article.exists({
+            chatId: null,
+            embeddingStatus: 'embedded',
+            embeddingModel: 'deterministic',
+          });
+          if (hasDetGlobal) {
+            const detDocs = await new ChromaRetriever({
+              embeddings: new DeterministicEmbeddings(),
+              ...filterOpts,
+            }).invoke(q);
+            docs.push(...detDocs);
+          }
+        } catch {
+          // Non-blocking fallback check
+        }
+      }
       const bestByArticle = new Map();
 
       for (const doc of docs) {

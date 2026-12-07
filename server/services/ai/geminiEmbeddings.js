@@ -36,7 +36,7 @@ class GeminiEmbeddings extends Embeddings {
     this.outputDimensionality = fields.outputDimensionality || VECTOR_DIM;
     this.batchSize = fields.batchSize || 50;
     this.concurrency = fields.concurrency || 3;
-    this.timeoutMs = fields.timeoutMs || 15000;
+    this.timeoutMs = fields.timeoutMs || 30000;
   }
 
   async _embedBatch(texts, taskType) {

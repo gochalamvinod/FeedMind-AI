@@ -39,22 +39,32 @@ function canonicalizeUrl(rawUrl) {
 /**
  * Strip HTML tags, scripts, styles, and collapse whitespace into clean readable text.
  */
-function cleanHtmlText(input) {
+function cleanHtmlText(input, { preserveNewlines = false } = {}) {
   if (!input || typeof input !== 'string') return '';
 
   const $ = cheerio.load(input);
   $('script, style, noscript, iframe, svg').remove();
 
   // Add spacing around block elements so sentences don't smash together
+  const sep = preserveNewlines ? '\n' : ' ';
   $('p, br, li, h1, h2, h3, h4, h5, h6, div, blockquote, tr').each((_, el) => {
-    $(el).append(' ');
+    $(el).append(sep);
   });
 
-  const text = $.text()
-    .replace(/\u00a0/g, ' ')
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
+  let text = $.text().replace(/\u00a0/g, ' ');
+  if (preserveNewlines) {
+    text = text
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n');
+  } else {
+    text = text
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
 
   return text;
 }

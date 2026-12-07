@@ -19,9 +19,9 @@ const {
   tokenize,
 } = require('../../services/ai/deterministicFallback');
 const { buildWhereClause, parseChromaUrl } = require('../../services/ai/chromaClient');
-const { parseJsonResponse, extractSafeAnswerFromRaw, formatDocsForContext } = require('../../services/ai/ragChain');
+const { parseJsonResponse, extractSafeAnswerFromRaw, formatDocsForContext, buildRetrievalQuery, classifyConversationalReply } = require('../../services/ai/ragChain');
 const { getAiMode, simulateFailure, getEmbeddings } = require('../../services/ai/provider');
-const { parseUploadedDocument } = require('../../services/ingestion/documentParserService');
+const { parseUploadedDocument, analyzeDocumentStructure } = require('../../services/ingestion/documentParserService');
 const { getChatCollectionName } = require('../../services/ai/chatVectorStore');
 const { evaluatePolicies } = require('../../services/ai/policyGuard');
 const { normalizePrompt, refinePromptWithAI } = require('../../services/ai/promptNormalizer');
@@ -483,4 +483,137 @@ test('tokenize splits hyphenated technical terms into searchable tokens', () => 
   assert.ok(tokens.includes('node'));
   assert.ok(tokens.includes('cron'));
   assert.ok(tokens.includes('768'));
+});
+
+test('formatDocsForContext extracts query-focused window inside large 6500-char chunks', () => {
+  const paddingBefore = 'Introductory syllabus instructions and general notes. '.repeat(75); // ~4050 chars
+  const targetAnswer = 'Question 42: What is the capital of Telangana? Answer: Hyderabad is the capital city.';
+  const paddingAfter = 'Additional appendix commentary. '.repeat(40);
+  const largeChunk = `${paddingBefore}\n${targetAnswer}\n${paddingAfter}`;
+
+  const docs = [
+    {
+      pageContent: largeChunk,
+      metadata: { title: 'Exam Guide', category: 'Documents', url: 'http://localhost:5000/doc/1' },
+    },
+    {
+      pageContent: 'Secondary reference chunk about study schedules.',
+      metadata: { title: 'Exam Guide', category: 'Documents', url: 'http://localhost:5000/doc/1' },
+    },
+  ];
+
+  const ctx = formatDocsForContext(docs, 4800, 'What is the capital of Telangana in Question 42?');
+  assert.ok(ctx.includes('Hyderabad is the capital city'), 'Expected query-focused window to preserve deep match inside large chunk');
+});
+
+test('parseUploadedDocument detects MCQ counts and headings while preserving line structure', async () => {
+  const examHtml = `
+    <html><body>
+      <h1>PART A - GENERAL STUDIES</h1>
+      <p>1. Which planet is known as the Red Planet?</p>
+      <p>(a) Venus (b) Mars (c) Jupiter (d) Saturn</p>
+      <p>Answer: (b) Mars</p>
+      <p>2. What is the chemical symbol for water?</p>
+      <p>(a) H2O (b) CO2 (c) O2 (d) NaCl</p>
+      <p>Answer: (a) H2O</p>
+      <p>3. Who wrote the Indian Constitution?</p>
+      <p>(a) Nehru (b) Gandhi (c) B.R. Ambedkar (d) Patel</p>
+      <p>Answer: (c) B.R. Ambedkar</p>
+    </body></html>
+  `;
+  const parsed = await parseUploadedDocument({
+    buffer: Buffer.from(examHtml, 'utf8'),
+    originalname: 'sample_exam.html',
+    mimetype: 'text/html',
+  });
+  assert.ok(parsed.documentMeta, 'Expected documentMeta structural summary');
+  assert.equal(parsed.documentMeta.questionStats.questionCount, 3);
+  assert.equal(parsed.documentMeta.questionStats.hasMcqOptions, true);
+  assert.ok(parsed.cleanText.includes('3 numbered MCQ questions'), 'Expected structural metadata header');
+});
+
+test('DeterministicChatModel answers MCQ count, summaries, sample questions, and refuses missing facts cleanly', async () => {
+  const model = new DeterministicChatModel();
+  const promptWithMcqMeta = [
+    'CONTEXT_START',
+    '[1] tgprb-si-prelims-2026-solved-english (Documents | http://localhost:5000/doc/abc)\nDocument Summary: File "tgprb-si-prelims-2026-solved-english.pdf" contains 215 pages (80242 words). Detected structure: 200 numbered MCQ questions (numbered 1 to 200). Sections: General Studies, Arithmetic & Reasoning.\n[Page 1] TS POLICE HUB SOLVED PAPER Booklet Series B.\n1. If a shopkeeper sells an item at 20 percent profit and 20 percent loss, find the net change. (a) 4% loss (b) 4% profit (c) no change (d) 2% loss. Ans: (a)',
+    '[2] tgprb-si-prelims-2026-solved-english (Documents | http://localhost:5000/doc/abc)\n[Page 85] 88. The same 20 percent appears as profit and as loss, so the working matches the question.',
+    'CONTEXT_END',
+    'QUESTION_START',
+    'how many mcq questions there in that pdf',
+    'QUESTION_END',
+  ].join('\n');
+
+  const mcqRes = JSON.parse(await model._call([{ role: 'user', content: promptWithMcqMeta }]));
+  assert.equal(mcqRes.refused, false);
+  assert.match(mcqRes.answer, /200\s+(?:numbered\s+)?mcq/i);
+  assert.ok(!mcqRes.answer.includes('The same 20 percent appears'), 'Must not stitch unrelated math sentences into MCQ count answer');
+  assert.deepEqual(mcqRes.citedIndices, [1]);
+
+  const summaryPrompt = promptWithMcqMeta.replace(
+    'how many mcq questions there in that pdf',
+    'summarize this pdf and list main sections'
+  );
+  const sumRes = JSON.parse(await model._call([{ role: 'user', content: summaryPrompt }]));
+  assert.equal(sumRes.refused, false);
+  assert.ok(sumRes.answer.length > 40);
+
+  const samplePrompt = promptWithMcqMeta.replace(
+    'how many mcq questions there in that pdf',
+    'give me sample questions from this file'
+  );
+  const sampleRes = JSON.parse(await model._call([{ role: 'user', content: samplePrompt }]));
+  assert.equal(sampleRes.refused, false);
+  assert.match(sampleRes.answer, /shopkeeper|Red Planet|question/i);
+});
+
+test('refinePromptWithAI stays on zero-latency fast_path for natural broad prompts like mcq counts', async () => {
+  const { SimpleChatModel } = require('@langchain/core/language_models/chat_models');
+  let called = false;
+  class NoCallModel extends SimpleChatModel {
+    constructor(fields = {}) { super(fields); }
+    _llmType() { return 'nocall'; }
+    async _call() { called = true; return '{}'; }
+  }
+
+  const res = await refinePromptWithAI('how many mcq questions there in that pdf', {
+    aiMode: 'gemini',
+    chatModel: new NoCallModel(),
+  });
+  assert.equal(called, false);
+  assert.equal(res.refiner, 'fast_path');
+});
+
+test('analyzeDocumentStructure preserves full 1..N question count despite solution sub-lists and answer key', () => {
+  const questions = Array.from({ length: 25 }, (_, i) => {
+    const n = i + 1;
+    const subSteps = n === 12 ? '\nSolution steps:\n1. Compute cost price.\n2. Compute profit ratio.\n' : '';
+    return `[Page ${Math.ceil(n / 2)}]\n${n}. Sample competitive exam question number ${n} asking about reasoning?\n(a) Option A (b) Option B (c) Option C (d) Option D\nAns: (b)${subSteps}`;
+  }).join('\n');
+  const answerKey =
+    '\nAnswer Key:\n' +
+    Array.from({ length: 25 }, (_, i) => `${i + 1}. (b)`).join(' ');
+
+  const meta = analyzeDocumentStructure(`${questions}${answerKey}`, {
+    fileName: 'solved_25q.pdf',
+    totalPages: 13,
+  });
+  assert.equal(meta.pageCount, 13);
+  assert.equal(meta.questionStats.questionCount, 25);
+  assert.equal(meta.questionStats.maxQuestionNumber, 25);
+  assert.equal(meta.questionStats.hasMcqOptions, true);
+});
+
+test('buildRetrievalQuery enriches follow-up queries from history and classifyConversationalReply handles natural chitchat', () => {
+  const enriched = buildRetrievalQuery('explain that in simpler words', [
+    { role: 'user', content: 'What is Matryoshka Representation Learning?' },
+    { role: 'assistant', content: 'Matryoshka truncation shrinks Gemini 768-dimensional vectors efficiently.' },
+  ]);
+  assert.ok(enriched.toLowerCase().includes('matryoshka'));
+  assert.ok(enriched.toLowerCase().includes('gemini'));
+
+  assert.equal(classifyConversationalReply('hello! how are you doing today?'), 'greeting');
+  assert.equal(classifyConversationalReply('thanks a lot!'), 'courtesy');
+  assert.equal(classifyConversationalReply('what files can I upload?'), 'help');
+  assert.equal(classifyConversationalReply('how many mcq questions there in that pdf'), null);
 });

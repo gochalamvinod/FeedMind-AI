@@ -19,14 +19,6 @@ async function vectorizeArticle(article, sourceName = '', targetCollection = nul
   const collectionName =
     targetCollection || (article.chatId ? getChatCollectionName(article.chatId) : COLLECTION_NAME);
 
-  // Clear stale vectors/chunks before writing new chunks (handles content updates cleanly)
-  try {
-    await deleteByArticleId(articleIdStr, collectionName);
-  } catch (err) {
-    // Proceed even if Chroma collection has no prior vectors for this article
-  }
-  await Chunk.deleteMany({ articleId: article._id });
-
   const docs = await splitArticleIntoDocuments({
     title: article.title,
     text: article.cleanContent || article.rawContent || article.title,
@@ -43,6 +35,12 @@ async function vectorizeArticle(article, sourceName = '', targetCollection = nul
   });
 
   if (docs.length === 0) {
+    try {
+      await deleteByArticleId(articleIdStr, collectionName);
+    } catch {
+      // Ignore if Chroma collection has no prior vectors
+    }
+    await Chunk.deleteMany({ articleId: article._id });
     article.embeddingStatus = 'embedded';
     article.embeddingError = null;
     article.chunkCount = 0;
@@ -54,7 +52,9 @@ async function vectorizeArticle(article, sourceName = '', targetCollection = nul
   try {
     embeddingsProvider = getEmbeddings();
   } catch (err) {
-    await markArticleChunksFailed(article, docs, err.message);
+    if (article.embeddingStatus !== 'embedded') {
+      await markArticleChunksFailed(article, docs, err.message);
+    }
     return { embedded: 0, failed: docs.length, error: err.message };
   }
 
@@ -81,6 +81,14 @@ async function vectorizeArticle(article, sourceName = '', targetCollection = nul
         throw embedErr;
       }
     }
+
+    // Clear stale vectors/chunks ONLY after new vectors are computed so failed re-indexes never corrupt old data
+    try {
+      await deleteByArticleId(articleIdStr, collectionName);
+    } catch {
+      // Proceed even if Chroma collection has no prior vectors for this article
+    }
+    await Chunk.deleteMany({ articleId: article._id });
 
     const ids = [];
     const embeddings = [];

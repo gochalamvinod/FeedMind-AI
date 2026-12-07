@@ -38,7 +38,7 @@ function countWords(str) {
 }
 
 const FAST_GREETING_RX =
-  /^(hi|hello|hey|yo|hola|good morning|good afternoon|good evening|thanks|thank you|bye|ok|okay)[!.?\s]*$/i
+  /^(?:hi+|hello+|hey+|yo+|hola|good\s+(?:morning|afternoon|evening)|how\s+are\s+you(?:\s+doing)?(?:\s+today)?|thanks?(?:\s+you)?(?:\s+so\s+much|\s+a\s+lot)?|bye|ok(?:ay)?)[!.?\s]*$/i
 
 const AskAI = () => {
   const {
