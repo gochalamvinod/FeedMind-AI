@@ -445,7 +445,7 @@ function buildTokenStats({ contextString, question, historyMessages, answerText,
       : null;
 
   return {
-    model: env.geminiModel || 'gemini-3.1-flash-lite',
+    model: chatModel?.resolvedModel || env.geminiModel || 'gemini-3.1-flash-lite',
     promptTokensUsed: approxPromptTokens,
     completionTokensUsed: approxCompletionTokens,
     fullCorpusTokens: baselineFull,

@@ -45,9 +45,35 @@ function withTimeout(promise, ms, label = 'Gemini request') {
   ]);
 }
 
+const FALLBACK_GEMINI_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-3.5-flash',
+];
+
+const DEGRADED_COOLDOWN_MS = 60000;
+const degradedModelUntil = new Map();
+const thinkingUnsupportedModels = new Set();
+
+function isModelInCooldown(modelName) {
+  if (process.env.NODE_ENV === 'test') return false;
+  const until = degradedModelUntil.get(modelName);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    degradedModelUntil.delete(modelName);
+    return false;
+  }
+  return true;
+}
+
+function markModelDegraded(modelName) {
+  if (process.env.NODE_ENV === 'test' || !modelName) return;
+  degradedModelUntil.set(modelName, Date.now() + DEGRADED_COOLDOWN_MS);
+}
+
 /**
- * LangChain SimpleChatModel wrapping @google/genai Gemini 3.1 Flash-Lite for ultra-low-token generation.
- * Implemented without LangGraph — strictly pure LangChain Core + @google/genai.
+ * LangChain SimpleChatModel wrapping @google/genai Gemini Flash/Flash-Lite models.
+ * Automatically retries without thinkingConfig when rejected and fails over across live Gemini models before falling back offline.
  */
 class GeminiFlashChatModel extends SimpleChatModel {
   constructor(fields = {}) {
@@ -56,14 +82,18 @@ class GeminiFlashChatModel extends SimpleChatModel {
     if (!apiKey || !String(apiKey).trim()) {
       throw new Error('GEMINI_API_KEY is required for GeminiFlashChatModel');
     }
-    this.client = new GoogleGenAI({ apiKey: String(apiKey).trim() });
+    this.client = fields.client || new GoogleGenAI({ apiKey: String(apiKey).trim() });
     this.modelName = fields.model || env.geminiModel || 'gemini-3.1-flash-lite';
+    this.fallbackModels = Array.isArray(fields.fallbackModels)
+      ? fields.fallbackModels
+      : FALLBACK_GEMINI_MODELS;
     this.temperature = fields.temperature ?? 0.1;
     this.maxOutputTokens = fields.maxOutputTokens ?? 700;
     this.timeoutMs = fields.timeoutMs ?? 25000;
     this.maxAttempts = fields.maxAttempts ?? 2;
     this.disableThinking = fields.disableThinking !== false;
     this.lastUsage = null;
+    this.resolvedModel = null;
   }
 
   _llmType() {
@@ -87,48 +117,72 @@ class GeminiFlashChatModel extends SimpleChatModel {
       }
     }
 
-    let useThinkingZero = this.disableThinking;
+    const allModels = Array.from(new Set([this.modelName, ...(this.fallbackModels || [])].filter(Boolean)));
+    const readyModels = allModels.filter((m) => !isModelInCooldown(m));
+    const candidateModels = readyModels.length > 0 ? readyModels : allModels;
+
     let lastErr = null;
 
-    for (let attempt = 0; attempt < this.maxAttempts; attempt++) {
-      try {
-        const config = {
-          temperature: this.temperature,
-          maxOutputTokens: this.maxOutputTokens,
-          ...(systemParts.length ? { systemInstruction: systemParts.join('\n\n') } : {}),
-          ...(useThinkingZero ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
-        };
+    for (const activeModel of candidateModels) {
+      let useThinkingZero =
+        this.disableThinking &&
+        (process.env.NODE_ENV === 'test' || !thinkingUnsupportedModels.has(activeModel));
 
-        const res = await withTimeout(
-          this.client.models.generateContent({
-            model: this.modelName,
-            contents,
-            config,
-          }),
-          this.timeoutMs,
-          'GeminiFlashChatModel'
-        );
-
-        if (res?.usageMetadata) {
-          this.lastUsage = {
-            promptTokenCount: res.usageMetadata.promptTokenCount ?? null,
-            candidatesTokenCount: res.usageMetadata.candidatesTokenCount ?? null,
-            totalTokenCount: res.usageMetadata.totalTokenCount ?? null,
+      for (let attempt = 0; attempt < this.maxAttempts; attempt++) {
+        try {
+          const config = {
+            temperature: this.temperature,
+            maxOutputTokens: this.maxOutputTokens,
+            ...(systemParts.length ? { systemInstruction: systemParts.join('\n\n') } : {}),
+            ...(useThinkingZero ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
           };
-        }
 
-        return res?.text || '';
-      } catch (err) {
-        lastErr = err;
-        // If endpoint rejects thinkingConfig, retry cleanly without thinkingConfig
-        if (useThinkingZero && Number(err?.status) === 400 && /thinking/i.test(err?.message || '')) {
-          useThinkingZero = false;
-          continue;
+          const res = await withTimeout(
+            this.client.models.generateContent({
+              model: activeModel,
+              contents,
+              config,
+            }),
+            this.timeoutMs,
+            `GeminiFlashChatModel (${activeModel})`
+          );
+
+          if (res?.usageMetadata) {
+            this.lastUsage = {
+              promptTokenCount: res.usageMetadata.promptTokenCount ?? null,
+              candidatesTokenCount: res.usageMetadata.candidatesTokenCount ?? null,
+              totalTokenCount: res.usageMetadata.totalTokenCount ?? null,
+            };
+          }
+          this.resolvedModel = activeModel;
+
+          return res?.text || '';
+        } catch (err) {
+          lastErr = err;
+          const status = Number(err?.status || err?.code || 0);
+
+          // Retry cleanly without thinkingConfig whenever an endpoint returns 400 with it enabled (don't burn maxAttempts)
+          if (useThinkingZero && status === 400) {
+            useThinkingZero = false;
+            if (process.env.NODE_ENV !== 'test') {
+              thinkingUnsupportedModels.add(activeModel);
+            }
+            attempt--;
+            continue;
+          }
+
+          const shouldSwitchModel = status === 404 || isTransientGeminiError(err);
+          if (shouldSwitchModel && activeModel !== candidateModels[candidateModels.length - 1]) {
+            markModelDegraded(activeModel);
+            break;
+          }
+
+          if (!isTransientGeminiError(err) || attempt === this.maxAttempts - 1) {
+            if (shouldSwitchModel) markModelDegraded(activeModel);
+            throw err;
+          }
+          await sleep(250 * (attempt + 1));
         }
-        if (!isTransientGeminiError(err) || attempt === this.maxAttempts - 1) {
-          throw err;
-        }
-        await sleep(250 * (attempt + 1));
       }
     }
 

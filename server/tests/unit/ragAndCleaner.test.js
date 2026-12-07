@@ -617,3 +617,46 @@ test('buildRetrievalQuery enriches follow-up queries from history and classifyCo
   assert.equal(classifyConversationalReply('what files can I upload?'), 'help');
   assert.equal(classifyConversationalReply('how many mcq questions there in that pdf'), null);
 });
+
+test('GeminiFlashChatModel strips unsupported thinkingConfig on 400 and fails over across live fallback models on 503', async () => {
+  const { GeminiFlashChatModel } = require('../../services/ai/geminiChatModel');
+  const calls = [];
+  const fakeClient = {
+    models: {
+      generateContent: async ({ model, config }) => {
+        calls.push({ model, hasThinking: Boolean(config.thinkingConfig) });
+        if (model === 'gemini-3.1-flash-lite') {
+          const err = new Error('503 UNAVAILABLE');
+          err.status = 503;
+          throw err;
+        }
+        if (model === 'gemini-3.5-flash-lite' && config.thinkingConfig) {
+          const err = new Error('Request contains an invalid argument.');
+          err.status = 400;
+          throw err;
+        }
+        return {
+          text: '{"policyViolation":false,"refused":false,"answer":"Live ok [1].","citedIndices":[1]}',
+          usageMetadata: { promptTokenCount: 25, candidatesTokenCount: 12, totalTokenCount: 37 },
+        };
+      },
+    },
+  };
+
+  const model = new GeminiFlashChatModel({
+    apiKey: 'fake-key-for-unit-test',
+    client: fakeClient,
+    model: 'gemini-3.1-flash-lite',
+    fallbackModels: ['gemini-3.5-flash-lite'],
+    maxAttempts: 1,
+  });
+
+  const out = await model._call([{ role: 'user', content: 'hi' }]);
+  assert.ok(out.includes('Live ok'));
+  assert.equal(model.resolvedModel, 'gemini-3.5-flash-lite');
+  assert.deepEqual(calls, [
+    { model: 'gemini-3.1-flash-lite', hasThinking: true },
+    { model: 'gemini-3.5-flash-lite', hasThinking: true },
+    { model: 'gemini-3.5-flash-lite', hasThinking: false },
+  ]);
+});
